@@ -29,6 +29,7 @@ ALL_TARGETS = [
     "dart-unsafe",
     "dart",
     "bun-jit",
+    "dartc",
     "bun-aot",
     "node",
     "shermes-typed",
@@ -41,6 +42,7 @@ DISPLAY_NAMES = {
     "dart-unsafe": "Dart AOT (unsafe pragmas)",
     "dart": "Dart AOT",
     "bun-jit": "Bun --compile (JIT)",
+    "dartc": "dartc v0.8.0",
     "bun-aot": "Bun --aot --trim",
     "node": "Node.js (V8)",
     "shermes-typed": "Static Hermes -typed",
@@ -73,6 +75,17 @@ def find_dart() -> str | None:
     candidate = Path.home() / "Projects" / "flutter" / "flutter" / "bin" / "cache" / "dart-sdk" / "bin" / "dart"
     if candidate.exists():
         return str(candidate)
+    return None
+
+
+def find_dartc(explicit: str | None) -> str | None:
+    if explicit and Path(explicit).exists():
+        return explicit
+    if env := os.environ.get("DARTC"):
+        if Path(env).exists():
+            return env
+    if p := shutil.which("dartc"):
+        return p
     return None
 
 
@@ -186,6 +199,7 @@ def main() -> None:
     parser.add_argument("--skip-tests", action="store_true", help="Skip unit tests")
     parser.add_argument("--skip-build", action="store_true", help="Reuse existing compiled binaries")
     parser.add_argument("--runs", type=int, default=3, help="Number of runs per target (takes median; default: 3)")
+    parser.add_argument("--dartc", help="Path to medz/dartc binary")
     parser.add_argument("--shermes", help="Path to Static Hermes `shermes` binary")
     args = parser.parse_args()
 
@@ -198,6 +212,7 @@ def main() -> None:
     RESULTS_DIR.mkdir(parents=True, exist_ok=True)
 
     dart_bin = find_dart()
+    dartc_bin = find_dartc(args.dartc)
     bun_bin = shutil.which("bun")
     node_bin = shutil.which("node")
     perry_bin = shutil.which("perry")
@@ -248,6 +263,23 @@ def main() -> None:
                     env=dart_env,
                 )
             json_out = RESULTS_DIR / f"{target}_raw.json"
+            bench_cmd = [str(bin_path), "--out", str(json_out)]
+
+        elif target == "dartc":
+            if not dartc_bin:
+                print("  SKIP: dartc not found (pass --dartc or set DARTC env var)")
+                continue
+            test_bin = BUILD_DIR / "dl_region_dartc_test"
+            bin_path = BUILD_DIR / "dl_region_dartc_bench"
+            if not args.skip_build:
+                print("  Compiling dartc binaries ...")
+                if not args.skip_tests:
+                    run_cmd([dartc_bin, "test/fast_region_test.dart", "-o", str(test_bin)], cwd=ROOT / "dart")
+                run_cmd([dartc_bin, "bin/bench.dart", "-o", str(bin_path)], cwd=ROOT / "dart")
+            if not args.skip_tests:
+                print("  Running dartc tests ...")
+                run_cmd([str(test_bin)])
+            json_out = RESULTS_DIR / "dartc_raw.json"
             bench_cmd = [str(bin_path), "--out", str(json_out)]
 
         elif target == "bun-jit":
@@ -355,7 +387,7 @@ def main() -> None:
         run_rss: list[float] = []
         for run_idx in range(num_runs):
             stdout, fp_mib_i, rss_mib_i = run_timed(bench_cmd, env=env_override)
-            if target in ("dart", "dart-unsafe"):
+            if target in ("dart", "dart-unsafe", "dartc"):
                 b_i = parse_benchmarks_json((RESULTS_DIR / f"{target}_raw.json").read_text())
             else:
                 b_i = parse_benchmarks_json(stdout)
