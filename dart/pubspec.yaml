@@ -1,0 +1,7 @@
+name: dl_region_dart
+description: Pure Dart FastRegion implementation, tests, and AOT benchmarks.
+version: 0.1.0
+publish_to: none
+
+environment:
+  sdk: ^3.5.0

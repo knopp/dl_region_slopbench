@@ -1,0 +1,11 @@
+# Build & benchmark outputs
+build/
+rust/target/
+
+# Language tooling caches
+dart/.dart_tool/
+ts/node_modules/
+
+# OS / editor noise
+.DS_Store
+*.swp
