@@ -14,6 +14,7 @@ import os
 import platform
 import re
 import shutil
+import statistics
 import subprocess
 import sys
 from pathlib import Path
@@ -25,6 +26,7 @@ RESULTS_DIR = BUILD_DIR / "results"
 
 ALL_TARGETS = [
     "rust",
+    "dart-unsafe",
     "dart",
     "bun-jit",
     "bun-aot",
@@ -36,6 +38,7 @@ ALL_TARGETS = [
 
 DISPLAY_NAMES = {
     "rust": "Rust (safe)",
+    "dart-unsafe": "Dart AOT (unsafe pragmas)",
     "dart": "Dart AOT",
     "bun-jit": "Bun --compile (JIT)",
     "bun-aot": "Bun --aot --trim",
@@ -182,6 +185,7 @@ def main() -> None:
     )
     parser.add_argument("--skip-tests", action="store_true", help="Skip unit tests")
     parser.add_argument("--skip-build", action="store_true", help="Reuse existing compiled binaries")
+    parser.add_argument("--runs", type=int, default=3, help="Number of runs per target (takes median; default: 3)")
     parser.add_argument("--shermes", help="Path to Static Hermes `shermes` binary")
     args = parser.parse_args()
 
@@ -224,23 +228,26 @@ def main() -> None:
             bin_path = ROOT / "rust" / "target" / "release" / "bench"
             bench_cmd = [str(bin_path)]
 
-        elif target == "dart":
+        elif target in ("dart", "dart-unsafe"):
             if not dart_bin:
                 print("  SKIP: dart not found")
                 continue
             env_override = dart_env
+            is_unsafe = target == "dart-unsafe"
+            test_file = "test/fast_region_unsafe_test.dart" if is_unsafe else "test/fast_region_test.dart"
+            bench_file = "bin/bench_unsafe.dart" if is_unsafe else "bin/bench.dart"
             if not args.skip_tests:
-                print("  Running dart test/fast_region_test.dart ...")
-                run_cmd([dart_bin, "run", "test/fast_region_test.dart"], cwd=ROOT / "dart", env=dart_env)
-            bin_path = BUILD_DIR / "dl_region_dart_bench"
+                print(f"  Running dart {test_file} ...")
+                run_cmd([dart_bin, "run", test_file], cwd=ROOT / "dart", env=dart_env)
+            bin_path = BUILD_DIR / ("dl_region_dart_unsafe_bench" if is_unsafe else "dl_region_dart_bench")
             if not args.skip_build:
-                print("  Compiling Dart AOT binary ...")
+                print(f"  Compiling Dart AOT binary ({bench_file}) ...")
                 run_cmd(
-                    [dart_bin, "compile", "exe", "bin/bench.dart", "-o", str(bin_path)],
+                    [dart_bin, "compile", "exe", bench_file, "-o", str(bin_path)],
                     cwd=ROOT / "dart",
                     env=dart_env,
                 )
-            json_out = RESULTS_DIR / "dart_raw.json"
+            json_out = RESULTS_DIR / f"{target}_raw.json"
             bench_cmd = [str(bin_path), "--out", str(json_out)]
 
         elif target == "bun-jit":
@@ -341,17 +348,35 @@ def main() -> None:
             bench_cmd = [str(bin_path)]
 
         assert bench_cmd is not None
-        print(f"  Running 40 benchmarks ...")
-        stdout, fp_mib, rss_mib = run_timed(bench_cmd, env=env_override)
-        if target == "dart":
-            benches = parse_benchmarks_json((RESULTS_DIR / "dart_raw.json").read_text())
-        else:
-            benches = parse_benchmarks_json(stdout)
+        num_runs = max(1, args.runs)
+        print(f"  Running 40 benchmarks ({num_runs}x, taking median) ...")
+        run_benches: list[dict[str, float]] = []
+        run_fps: list[float] = []
+        run_rss: list[float] = []
+        for run_idx in range(num_runs):
+            stdout, fp_mib_i, rss_mib_i = run_timed(bench_cmd, env=env_override)
+            if target in ("dart", "dart-unsafe"):
+                b_i = parse_benchmarks_json((RESULTS_DIR / f"{target}_raw.json").read_text())
+            else:
+                b_i = parse_benchmarks_json(stdout)
+            run_benches.append(b_i)
+            run_fps.append(fp_mib_i)
+            run_rss.append(rss_mib_i)
+            if num_runs > 1:
+                print(
+                    f"    run {run_idx + 1}/{num_runs}: {sum(b_i.values()):.1f} us | "
+                    f"Footprint {fp_mib_i:.2f} MiB | RSS {rss_mib_i:.2f} MiB"
+                )
 
+        all_keys = sorted(run_benches[0].keys())
+        benches = {k: statistics.median(rb[k] for rb in run_benches) for k in all_keys}
+        fp_mib = statistics.median(run_fps)
+        rss_mib = statistics.median(run_rss)
         total_us = sum(benches.values())
         entry = {
             "target": target,
             "name": DISPLAY_NAMES[target],
+            "runs": num_runs,
             "total_us": total_us,
             "peak_footprint_mib": fp_mib,
             "peak_rss_mib": rss_mib,
@@ -361,7 +386,7 @@ def main() -> None:
         summary[target] = entry
         (RESULTS_DIR / f"{target}.json").write_text(json.dumps(entry, indent=2))
         print(
-            f"  Done: {total_us:.1f} us | Footprint {fp_mib:.2f} MiB | "
+            f"  Median ({num_runs} runs): {total_us:.1f} us | Footprint {fp_mib:.2f} MiB | "
             f"RSS {rss_mib:.2f} MiB | Size {entry['binary_size']}"
         )
 

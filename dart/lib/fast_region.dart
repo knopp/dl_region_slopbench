@@ -324,11 +324,40 @@ final class _PackedBuf {
     count += n;
   }
 
+  /// Always allocates a fresh exact-sized copy (safe to call on reused scratch buffers).
+  Int32List copyExactList() {
+    final len = count * stride;
+    return Int32List(len)..setRange(0, len, data);
+  }
+
   Int32List toExactList() {
     final len = count * stride;
     return len == data.length ? data : (Int32List(len)..setRange(0, len, data));
   }
 }
+
+// ---------------------------------------------------------------------------
+// Isolate-local scratch buffers (Dart isolates are single-threaded, so reusing
+// temporary buffers avoids repeated GC allocation and zero-fill overhead).
+// ---------------------------------------------------------------------------
+
+final Int32List _radixCounts = Int32List(256);
+final _PackedBuf _radixDstBuf = _PackedBuf(4, 256);
+final Int64List _cullGrid = Int64List(64);
+final _PackedBuf _cullKept = _PackedBuf(4, 256);
+final _PackedBuf _workScratch = _PackedBuf(4, 256);
+final _PackedBuf _activeScratch = _PackedBuf(3, 64);
+final _PackedBuf _buildLines = _PackedBuf(3, 256);
+final _PackedBuf _buildSpans = _PackedBuf(2, 512);
+final Int32List _tmpLineA = Int32List(3);
+final Int32List _tmpSpanA = Int32List(2);
+final Int32List _tmpLineB = Int32List(3);
+final Int32List _tmpSpanB = Int32List(2);
+final List<_PackedBuf> _stripBuckets = List<_PackedBuf>.generate(
+  _maxStrips,
+  (_) => _PackedBuf(4, 64),
+  growable: false,
+);
 
 // ---------------------------------------------------------------------------
 // Core bitmask, search, sort, and span helpers
@@ -425,8 +454,10 @@ _RectList _radixSortByTop(_RectList rects, int count, int minTop, int maxTop) {
   final range = (maxTop - minTop) & 0xFFFFFFFF;
   final passes = (range.bitLength + 7) >> 3;
   var src = rects;
-  var dst = _RectList(Int32List(count << 2));
-  final counts = Int32List(256);
+  _radixDstBuf.count = 0;
+  _radixDstBuf.ensureExtra(count);
+  var dst = _radixDstBuf.rects;
+  final counts = _radixCounts;
 
   for (var pass = 0; pass < passes; pass++) {
     final shift = pass << 3;
@@ -486,25 +517,23 @@ final class _Strip {
   int get spanCount => spans == null ? 1 : _SpanList(spans!).count;
 
   @pragma('vm:prefer-inline')
-  _LineList get _linesView =>
-      _LineList(lines ?? _singleLine(bounds.top, bounds.bottom));
+  _LineList _linesView(Int32List tmp) {
+    final l = lines;
+    if (l != null) return _LineList(l);
+    tmp[0] = bounds.top;
+    tmp[1] = bounds.bottom;
+    tmp[2] = 1;
+    return _LineList(tmp);
+  }
 
   @pragma('vm:prefer-inline')
-  _SpanList get _spansView =>
-      _SpanList(spans ?? _singleSpan(bounds.left, bounds.right));
-
-  // Keep cold single-rect fallback allocations out-of-line so `_linesView` and
-  // `_spansView` stay tiny and inline cleanly on the common complex-strip path.
-  @pragma('vm:never-inline')
-  static Int32List _singleLine(int top, int bottom) => Int32List(3)
-    ..[0] = top
-    ..[1] = bottom
-    ..[2] = 1;
-
-  @pragma('vm:never-inline')
-  static Int32List _singleSpan(int left, int right) => Int32List(2)
-    ..[0] = left
-    ..[1] = right;
+  _SpanList _spansView(Int32List tmp) {
+    final s = spans;
+    if (s != null) return _SpanList(s);
+    tmp[0] = bounds.left;
+    tmp[1] = bounds.right;
+    return _SpanList(tmp);
+  }
 
   bool intersectsLTRB(int rl, int rt, int rr, int rb) {
     if (!bounds.intersectsLTRB(rl, rt, rr, rb)) return false;
@@ -604,11 +633,9 @@ _Strip? _finalizeStrip(IRect bounds, _PackedBuf linesBuf, _PackedBuf spansBuf) {
   if (spansBuf.count == 0) return null;
   if (spansBuf.count == 1) return _Strip.simple(bounds);
 
-  final rawLines = linesBuf.toExactList();
-  final rawSpans = spansBuf.toExactList();
-  final ls = _LineList(rawLines);
-  final sp = _SpanList(rawSpans);
-  final lineCount = ls.count;
+  final ls = linesBuf.lines;
+  final sp = spansBuf.spans;
+  final lineCount = linesBuf.count;
   final yShift = _maskShift64(bounds.height);
 
   var yMask = 0;
@@ -629,9 +656,15 @@ _Strip? _finalizeStrip(IRect bounds, _PackedBuf linesBuf, _PackedBuf spansBuf) {
     sb = se;
   }
 
-  return area == bounds.area
-      ? _Strip.simple(bounds)
-      : _Strip.complex(bounds, area, yMask, yShift, rawLines, rawSpans);
+  if (area == bounds.area) return _Strip.simple(bounds);
+  return _Strip.complex(
+    bounds,
+    area,
+    yMask,
+    yShift,
+    linesBuf.copyExactList(),
+    spansBuf.copyExactList(),
+  );
 }
 
 @pragma('vm:prefer-inline')
@@ -847,8 +880,12 @@ _Strip? _buildStrip(_RectList rects, int rectCount, _PackedBuf activeBuf) {
   }
   final bounds = IRect.fromLTRB(minL, rects.top(0), maxR, maxB);
 
-  final lines = _PackedBuf(3, rectCount);
-  final spans = _PackedBuf(2, rectCount * 2);
+  final lines = _buildLines;
+  final spans = _buildSpans;
+  lines.count = 0;
+  spans.count = 0;
+  lines.ensureExtra(rectCount);
+  spans.ensureExtra(rectCount * 2);
   activeBuf.count = 0;
 
   var nextRect = 0;
@@ -988,14 +1025,18 @@ _Strip? _unionStrips(_Strip? a, _Strip? b) {
     }
   }
 
-  final aLines = a._linesView;
-  final aSpans = a._spansView;
-  final bLines = b._linesView;
-  final bSpans = b._spansView;
+  final aLines = a._linesView(_tmpLineA);
+  final aSpans = a._spansView(_tmpSpanA);
+  final bLines = b._linesView(_tmpLineB);
+  final bSpans = b._spansView(_tmpSpanB);
   final aCount = aLines.count;
   final bCount = bLines.count;
-  final lines = _PackedBuf(3, aCount + bCount);
-  final spans = _PackedBuf(2, aSpans.count + bSpans.count);
+  final lines = _buildLines;
+  final spans = _buildSpans;
+  lines.count = 0;
+  spans.count = 0;
+  lines.ensureExtra(aCount + bCount);
+  spans.ensureExtra(aSpans.count + bSpans.count);
 
   var ai = 0;
   var bi = 0;
@@ -1057,10 +1098,10 @@ _Strip? _intersectStrips(_Strip? a, _Strip? b) {
   if (a.isSimple && ab.contains(bb)) return b;
   if (b.isSimple && bb.contains(ab)) return a;
 
-  final aLines = a._linesView;
-  final aSpans = a._spansView;
-  final bLines = b._linesView;
-  final bSpans = b._spansView;
+  final aLines = a._linesView(_tmpLineA);
+  final aSpans = a._spansView(_tmpSpanA);
+  final bLines = b._linesView(_tmpLineB);
+  final bSpans = b._spansView(_tmpSpanB);
   final aCount = aLines.count;
   final bCount = bLines.count;
   var ai = 0;
@@ -1074,8 +1115,10 @@ _Strip? _intersectStrips(_Strip? a, _Strip? b) {
   }
   if (ai >= aCount || bi >= bCount) return null;
 
-  final outLines = _PackedBuf(3);
-  final outSpans = _PackedBuf(2);
+  final outLines = _buildLines;
+  final outSpans = _buildSpans;
+  outLines.count = 0;
+  outSpans.count = 0;
   var minL = _maxI32;
   var maxR = _minI32;
   var firstTop = 0;
@@ -1139,9 +1182,11 @@ _PackedBuf _coarseCullOverdraw(_RectList input, int count, IRect bounds) {
   final bl = bounds.left;
   final bt = bounds.top;
 
-  final grid = Int64List(64);
-  final half = count >> 1;
-  final kept = _PackedBuf(4, half < 4 ? 4 : half);
+  final grid = _cullGrid;
+  grid.fillRange(0, 64, 0);
+  final kept = _cullKept;
+  kept.count = 0;
+  kept.ensureExtra(count >> 1);
 
   for (var pass = 0; pass < 2; pass++) {
     final passBig = pass == 0;
@@ -1287,11 +1332,15 @@ final class FastRegion {
       work = culled.rects;
       workCount = culled.count;
     } else if (count == totalIn) {
-      work =
-          _RectList(Int32List(count << 2)..setRange(0, count << 2, input.raw));
+      _workScratch.count = 0;
+      _workScratch.ensureExtra(count);
+      _workScratch.data.setRange(0, count << 2, input.raw);
+      work = _workScratch.rects;
       workCount = count;
     } else {
-      work = _RectList(Int32List(count << 2));
+      _workScratch.count = 0;
+      _workScratch.ensureExtra(count);
+      work = _workScratch.rects;
       var out = 0;
       for (var i = 0; i < totalIn; i++) {
         if (input.left(i) < input.right(i) && input.top(i) < input.bottom(i)) {
@@ -1304,7 +1353,7 @@ final class FastRegion {
     final sorted = _radixSortByTop(work, workCount, minT, maxT);
     final firstStrip = minL >> _stripShift;
     final spanStrips = ((maxR - 1) >> _stripShift) - firstStrip + 1;
-    final activeScratch = _PackedBuf(3, 64);
+    final activeScratch = _activeScratch;
 
     // Single strip (<= 256 px) or wide canvas (> 16,384 px): one unpartitioned strip.
     if (spanStrips <= 1 || spanStrips > _maxStrips) {
@@ -1319,12 +1368,10 @@ final class FastRegion {
       );
     }
 
-    final bucketCap = workCount >= 32 ? max(workCount ~/ spanStrips, 16) : 4;
-    final buckets = List<_PackedBuf>.generate(
-      spanStrips,
-      (_) => _PackedBuf(4, bucketCap),
-      growable: false,
-    );
+    final buckets = _stripBuckets;
+    for (var s = 0; s < spanStrips; s++) {
+      buckets[s].count = 0;
+    }
 
     for (var i = 0; i < workCount; i++) {
       final rl = sorted.left(i);

@@ -188,6 +188,15 @@ class PackedBuf {
     this.count += n;
   }
 
+  // Always allocates a fresh exact-sized copy (safe to call on reused scratch buffers).
+  copyExactArray(): Int32Array {
+    const len = this.count * this.stride;
+    const out = new Int32Array(len);
+    const d = this.data;
+    for (let i = 0; i < len; i++) out[i] = d[i];
+    return out;
+  }
+
   toExactArray(): Int32Array {
     const len = this.count * this.stride;
     if (len === this.data.length) return this.data;
@@ -290,14 +299,22 @@ function spansIntersect(
   return false;
 }
 
-// Module-level scratch buffers equivalent to Rust's stack arrays ([0u32; 256],
-// [0u64; 64], [SpanLine; 1], [Span; 1]) — zero per-call heap allocations.
+// Module-level scratch buffers reused across calls — eliminates temporary
+// typed-array allocation and zero-fill churn on every build/union/intersection.
 const _radixCounts = new Int32Array(256);
+const _radixDstBuf = new PackedBuf(4, 256);
 const _cullGrid = new Uint32Array(128);
+const _cullKept = new PackedBuf(4, 256);
+const _workScratch = new PackedBuf(4, 256);
+const _activeScratch = new PackedBuf(3, 64);
+const _buildLines = new PackedBuf(3, 256);
+const _buildSpans = new PackedBuf(2, 512);
 const _tmpLineA = new Int32Array(3);
 const _tmpSpanA = new Int32Array(2);
 const _tmpLineB = new Int32Array(3);
 const _tmpSpanB = new Int32Array(2);
+const _stripBuckets: PackedBuf[] = [];
+for (let _s = 0; _s < MAX_STRIPS; _s++) _stripBuckets.push(new PackedBuf(4, 64));
 
 function makeSimpleStrip(bounds: IRect): Strip {
   return new Strip(bounds, bounds.area, 0, 0, 0, null, null);
@@ -337,7 +354,9 @@ function radixSortByTop(
   const range = (maxTop - minTop) >>> 0;
   const passes = ((32 - Math.clz32(range)) + 7) >>> 3;
   let src: Int32Array = rects;
-  let dst: Int32Array = new Int32Array(len4);
+  _radixDstBuf.count = 0;
+  _radixDstBuf.ensureExtra(count);
+  let dst: Int32Array = _radixDstBuf.data;
   const counts = _radixCounts;
 
   for (let pass = 0; pass < passes; pass++) {
@@ -519,8 +538,8 @@ function finalizeStrip(bounds: IRect, linesBuf: PackedBuf, spansBuf: PackedBuf):
   if (spansBuf.count === 0) return null;
   if (spansBuf.count === 1) return makeSimpleStrip(bounds);
 
-  const ls = linesBuf.toExactArray();
-  const sp = spansBuf.toExactArray();
+  const ls = linesBuf.data;
+  const sp = spansBuf.data;
   const lineCount = linesBuf.count;
   const yShift = maskShift64(bounds.height);
   const bTop = bounds.top;
@@ -545,9 +564,16 @@ function finalizeStrip(bounds: IRect, linesBuf: PackedBuf, spansBuf: PackedBuf):
     sb = se;
   }
 
-  return area === bounds.area
-    ? makeSimpleStrip(bounds)
-    : new Strip(bounds, area, yMaskLo, yMaskHi, yShift, ls, sp);
+  if (area === bounds.area) return makeSimpleStrip(bounds);
+  return new Strip(
+    bounds,
+    area,
+    yMaskLo,
+    yMaskHi,
+    yShift,
+    linesBuf.copyExactArray(),
+    spansBuf.copyExactArray(),
+  );
 }
 
 function commitSpans(
@@ -784,8 +810,12 @@ function buildStrip(rects: Int32Array, rectCount: number, activeBuf: PackedBuf):
   }
   const bounds = new IRect(minL, rects[1], maxR, maxB);
 
-  const lines = new PackedBuf(3, rectCount);
-  const spans = new PackedBuf(2, rectCount * 2);
+  const lines = _buildLines;
+  const spans = _buildSpans;
+  lines.count = 0;
+  spans.count = 0;
+  lines.ensureExtra(rectCount);
+  spans.ensureExtra(rectCount * 2);
   activeBuf.count = 0;
 
   let nextRect = 0;
@@ -946,8 +976,12 @@ function unionStrips(a: Strip | null, b: Strip | null): Strip | null {
   const bSpans = b.spansView(_tmpSpanB);
   const aCount = a.lineCount;
   const bCount = b.lineCount;
-  const lines = new PackedBuf(3, aCount + bCount);
-  const spans = new PackedBuf(2, a.spanCount + b.spanCount);
+  const lines = _buildLines;
+  const spans = _buildSpans;
+  lines.count = 0;
+  spans.count = 0;
+  lines.ensureExtra(aCount + bCount);
+  spans.ensureExtra(a.spanCount + b.spanCount);
 
   let ai = 0;
   let bi = 0;
@@ -1033,8 +1067,10 @@ function intersectStrips(a: Strip | null, b: Strip | null): Strip | null {
   }
   if (ai >= aCount || bi >= bCount) return null;
 
-  const outLines = new PackedBuf(3);
-  const outSpans = new PackedBuf(2);
+  const outLines = _buildLines;
+  const outSpans = _buildSpans;
+  outLines.count = 0;
+  outSpans.count = 0;
   let minL = MAX_I32;
   let maxR = MIN_I32;
   let firstTop = 0;
@@ -1102,8 +1138,9 @@ function coarseCullOverdraw(input: Int32Array, count: number, bounds: IRect): Pa
 
   const grid = _cullGrid;
   for (let i = 0; i < 128; i++) grid[i] = 0;
-  const initCap = count >>> 1;
-  const kept = new PackedBuf(4, initCap < 4 ? 4 : initCap);
+  const kept = _cullKept;
+  kept.count = 0;
+  kept.ensureExtra(count >>> 1);
   const len4 = count << 2;
 
   for (let pass = 0; pass < 2; pass++) {
@@ -1274,11 +1311,15 @@ export class FastRegion {
       work = culled.data;
       workCount = culled.count;
     } else if (count === totalIn) {
-      work = new Int32Array(len4);
+      _workScratch.count = 0;
+      _workScratch.ensureExtra(count);
+      work = _workScratch.data;
       for (let i = 0; i < len4; i++) work[i] = input[i];
       workCount = count;
     } else {
-      work = new Int32Array(count << 2);
+      _workScratch.count = 0;
+      _workScratch.ensureExtra(count);
+      work = _workScratch.data;
       let out = 0;
       for (let i = 0; i < len4; i += 4) {
         if (input[i] < input[i + 2] && input[i + 1] < input[i + 3]) {
@@ -1295,7 +1336,7 @@ export class FastRegion {
     const sorted = radixSortByTop(work, workCount, minT, maxT);
     const firstStrip = minL >> STRIP_SHIFT;
     const spanStrips = ((maxR - 1) >> STRIP_SHIFT) - firstStrip + 1;
-    const activeScratch = new PackedBuf(3, 64);
+    const activeScratch = _activeScratch;
 
     if (spanStrips <= 1 || spanStrips > MAX_STRIPS) {
       const slot = buildStrip(sorted, workCount, activeScratch);
@@ -1304,11 +1345,9 @@ export class FastRegion {
       return new FastRegion(bounds, firstStrip, spanStrips > MAX_STRIPS, [slot]);
     }
 
-    const perStrip = (workCount / spanStrips) | 0;
-    const bucketCap = workCount >= 32 ? (perStrip > 16 ? perStrip : 16) : 4;
-    const buckets: PackedBuf[] = [];
+    const buckets = _stripBuckets;
     for (let s = 0; s < spanStrips; s++) {
-      buckets.push(new PackedBuf(4, bucketCap));
+      buckets[s].count = 0;
     }
 
     const wLen4 = workCount << 2;

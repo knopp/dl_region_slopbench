@@ -10,31 +10,32 @@ Inspired by Flutter's [`DlRegion`](https://github.com/flutter/flutter/blob/maste
 
 ## Results (Apple M1 Max, macOS 27.4)
 
-Total time across **40 benchmarks** (single-rect and region-vs-region intersection queries, union, intersection, building regions from 2,000 overlapping rectangles of varying sizes, and extracting rectangles):
+Total time across **40 benchmarks** (median of 3 runs per target — single-rect and region-vs-region intersection queries, union, intersection, building regions from 2,000 overlapping rectangles of varying sizes, and extracting rectangles):
 
 | Implementation | Total (µs) | vs Rust | Geomean vs Rust | Peak Footprint | Peak RSS | Binary Size |
 |---|---:|---:|---:|---:|---:|---:|
-| **Rust (safe)** | **575.6** | **1.00×** | **1.00×** | **3.84 MiB** | **4.36 MiB** | **510 KB** |
-| **Dart AOT** | **1,211.8** | **2.11×** | **1.80×** | **13.75 MiB** | **19.22 MiB** | **5.6 MB** |
-| Bun 1.5 `--compile` (JIT) | 1,378.9 | 2.40× | 2.19× | 82.50 MiB | 119.19 MiB | 133.1 MB |
-| Bun 1.5 `--compile --aot --trim` | 1,594.7 | 2.77× | 2.75× | 85.67 MiB | 97.02 MiB | 21.0 MB |
-| Node.js v26.12 (V8) | 1,910.2 | 3.32× | 3.70× | 536.19 MiB | 652.55 MiB | system |
-| Static Hermes (`-typed -O`) | 9,524.8 | 16.55× | 14.97× | 28.69 MiB | 33.41 MiB | 153 KB + 5.0 MB VM |
-| Static Hermes (untyped `-O`) | 14,348.0 | 24.93× | 26.11× | 52.02 MiB | 64.47 MiB | 315 KB + 5.0 MB VM |
-| Perry 0.5.1665 (LLVM 22) | 17,703.4 | 30.75× | 31.33× | 187.05 MiB | 200.09 MiB | 7.1 MB |
+| **Rust (safe)** | **563.2** | **1.00×** | **1.00×** | **3.83 MiB** | **4.34 MiB** | **510 KB** |
+| **Dart AOT (unsafe pragmas)** | **1,092.5** | **1.94×** | **1.34×** | **~25 MiB** | **~31 MiB** | **5.6 MB** |
+| **Dart AOT** | **1,170.3** | **2.08×** | **1.73×** | **~25 MiB** | **~31 MiB** | **5.6 MB** |
+| Bun 1.5 `--compile` (JIT) | 1,178.1 | 2.09× | 1.91× | 79.08 MiB | 123.28 MiB | 133.1 MB |
+| Bun 1.5 `--compile --aot --trim` | 1,491.0 | 2.65× | 2.55× | 82.47 MiB | 91.53 MiB | 21.0 MB |
+| Node.js v26.12 (V8) | 1,530.8 | 2.72× | 2.64× | 454.56 MiB | 658.27 MiB | system |
+| Static Hermes (`-typed -O`) | 6,059.7 | 10.76× | 10.57× | 28.75 MiB | 33.45 MiB | 153 KB + 5.0 MB VM |
+| Static Hermes (untyped `-O`) | 13,260.4 | 23.55× | 24.62× | 53.03 MiB | 61.22 MiB | 315 KB + 5.0 MB VM |
+| Perry 0.5.1665 (LLVM 22) | 17,030.9 | 30.24× | 28.65× | 177.95 MiB | 200.47 MiB | 7.1 MB |
 
-*Memory measured via macOS `/usr/bin/time -l`: **Peak Footprint** (`phys_footprint`) is the process's actual private dirty RAM cost (heap, stack, writable/compressed pages, excluding clean shared/executable pages — what Activity Monitor reports), while **Peak RSS** also includes clean file-backed pages like the mapped binary and shared libraries.*
+*Memory measured via macOS `/usr/bin/time -l`: **Peak Footprint** (`phys_footprint`) is the process's actual private dirty RAM cost (heap, stack, writable/compressed pages, excluding clean shared/executable pages — what Activity Monitor reports), while **Peak RSS** also includes clean file-backed pages like the mapped binary and shared libraries. Dart AOT's nursery dynamically steps between ~14 MiB and ~26 MiB across short runs depending on GC timing; the steady-state ~25 MiB tier is reported for both Dart variants.*
 
 ### Category Breakdown (µs)
 
-| Category | Rust (safe) | Dart AOT | Bun JIT | Bun AOT | Node V8 | SHermes `-typed` | SHermes untyped | Perry |
-|---|---:|---:|---:|---:|---:|---:|---:|---:|
-| `IntersectsSingleRect` (4) | 4.9 | 7.2 | 9.8 | 11.6 | 10.3 | 42.6 | 120.1 | 156.5 |
-| `IntersectsRegion` (8) | 0.3 | 0.7 | 0.6 | 0.8 | 0.9 | 2.7 | 7.5 | 37.8 |
-| `Union` (8) | 61.4 | 136.9 | 206.9 | 225.2 | 297.9 | 1,588.8 | 2,218.3 | 1,710.8 |
-| `Intersection` (12) | 47.4 | 68.3 | 95.9 | 110.8 | 172.3 | 748.1 | 1,089.1 | 889.7 |
-| `FromRects` (4) | 445.7 | 955.6 | 1,034.2 | 1,177.9 | 1,373.1 | 6,593.7 | 10,395.8 | 14,499.6 |
-| `GetRects` (4) | 15.8 | 43.1 | 31.6 | 68.3 | 55.6 | 548.8 | 517.1 | 408.9 |
+| Category | Rust (safe) | Dart AOT (unsafe) | Dart AOT | Bun JIT | Bun AOT | Node V8 | SHermes `-typed` | SHermes untyped | Perry |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| `IntersectsSingleRect` (4) | 5.0 | 6.0 | 8.2 | 9.8 | 11.7 | 10.6 | 45.9 | 120.4 | 152.1 |
+| `IntersectsRegion` (8) | 0.3 | 0.5 | 0.8 | 0.6 | 0.8 | 1.0 | 2.9 | 7.6 | 37.8 |
+| `Union` (8) | 63.1 | 104.7 | 127.6 | 164.0 | 201.2 | 231.8 | 896.3 | 1,934.8 | 1,559.6 |
+| `Intersection` (12) | 45.6 | 46.0 | 65.5 | 78.1 | 96.1 | 111.4 | 475.5 | 957.1 | 819.2 |
+| `FromRects` (4) | 433.1 | 903.8 | 925.6 | 895.5 | 1,112.8 | 1,118.8 | 4,087.3 | 9,720.8 | 14,049.0 |
+| `GetRects` (4) | 16.1 | 31.6 | 42.7 | 30.1 | 68.3 | 57.2 | 551.8 | 519.6 | 413.3 |
 
 ### Toolchains
 - **Rust:** `rustc 1.100.0` (release, thin LTO, `#![forbid(unsafe_code)]`)
@@ -48,12 +49,12 @@ Total time across **40 benchmarks** (single-rect and region-vs-region intersecti
 
 ## Takeaways
 
-- **Rust (safe):** The baseline at `576 µs`, `3.8 MiB` memory footprint, and a `510 KB` binary with zero `unsafe`.
-- **Dart AOT:** The surprise winner among managed runtimes — within **1.8×–2.1×** of safe Rust, faster than every JS/TS runtime (including JITs), using only **`13.8 MiB`** peak memory and a **`5.6 MB`** standalone binary.
-- **Bun 1.5 (`--aot --trim`):** The only JS/TS AOT compiler that stays close to JIT speed (`1,595 µs` vs `1,379 µs`, ~15% slower) while shrinking the standalone binary **6.3×** (`133 MB → 21 MB`).
-- **Node.js (V8):** Solid throughput (`1,910 µs`), but V8's GC trades RAM aggressively in tight allocation loops, peaking at **`536 MiB` footprint / `653 MiB` RSS**.
-- **Static Hermes (`-typed -O`):** Great memory footprint (`28.7 MiB`) and tiny executable (`153 KB` + `5 MB` VM), and typed mode speeds up query paths 2.7× over untyped. Array-heavy loops lag behind because `-typed` doesn't support typed `Int32Array` yet and every array read/write currently goes through an out-of-line runtime call instead of inline indexing.
-- **Perry:** Compiles TypeScript via LLVM into a `7.1 MB` binary, but trails even untyped Static Hermes on both speed (`17.7 ms`) and memory (`187 MiB` footprint).
+- **Rust (safe):** The baseline at `563 µs`, `3.8 MiB` memory footprint, and a `510 KB` binary with zero `unsafe`.
+- **Dart AOT:** The surprise winner among managed runtimes — standard Dart AOT lands within **1.73× geomean / 2.08× total** of safe Rust (`1,170 µs`), beating every JS/TS runtime (including JITs), using ~**`25 MiB`** steady-state peak memory (down to `14 MiB` on shorter runs) and a **`5.6 MB`** standalone binary. Adding `@pragma('vm:unsafe:no-bounds-checks')` and `@pragma('vm:unsafe:no-interrupts')` (`dart/lib/fast_region_unsafe.dart`) brings it to **`1,093 µs`** (**`1.34×` geomean** vs safe Rust, matching Rust on `Intersection` at `46.0` vs `45.6 µs`).
+- **Bun 1.5 (`--compile` vs `--aot --trim`):** Bun JIT (`1,178 µs`) practically ties safe Dart AOT once scratch buffers are reused; Bun `--aot --trim` (`1,491 µs`) stays within ~26% of JIT while shrinking the standalone binary **6.3×** (`133 MB → 21 MB`).
+- **Node.js (V8):** Strong throughput (`1,531 µs`, catching up to Bun AOT once scratch buffers are reused), but V8's GC trades RAM aggressively in tight allocation loops, peaking at **`455 MiB` footprint / `658 MiB` RSS**.
+- **Static Hermes (`-typed -O`):** Reusing scratch buffers cut time by **36%** (`9,525 → 6,060 µs`, now 2.2× faster than untyped) with a compact **`28.8 MiB`** footprint and tiny executable (`153 KB` + `5 MB` VM). Array-heavy loops still lag behind because `-typed` doesn't support typed `Int32Array` yet and every array read/write currently goes through an out-of-line runtime call instead of inline indexing.
+- **Perry:** Compiles TypeScript via LLVM into a `7.1 MB` binary, but trails even untyped Static Hermes on both speed (`17.0 ms`) and memory (`178 MiB` footprint).
 
 ---
 
@@ -94,7 +95,7 @@ python3 scripts/run_benchmarks.py
 Run a subset:
 
 ```bash
-python3 scripts/run_benchmarks.py --only rust,dart,bun-jit,bun-aot,node
+python3 scripts/run_benchmarks.py --only rust,dart-unsafe,dart,bun-jit,bun-aot,node
 ```
 
 Include Static Hermes by pointing to your `shermes` binary:
